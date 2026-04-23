@@ -1,5 +1,18 @@
 # Telecom Bridge Gateway
 
+## Update
+
+Enhanced implementation to use binary Diameter protocol messaging instead of text framing.
+
+Implemented:
+- 20-byte Diameter header encoding/decoding
+- Binary TCP transport
+- Hop-by-Hop request correlation
+- CCR / CCA
+- CER / CEA
+- DWR / DWA
+- AVP framing with padding
+
 ## Stack
 Java 19, Spring Boot 3, JMeter
 

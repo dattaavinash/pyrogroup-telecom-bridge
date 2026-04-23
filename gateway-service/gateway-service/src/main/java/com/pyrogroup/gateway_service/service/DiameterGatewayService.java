@@ -4,36 +4,52 @@ import com.pyrogroup.gateway_service.dto.ChargeRequest;
 import com.pyrogroup.gateway_service.util.DiameterMessageBuilder;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
-import java.io.*;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.Socket;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 @Service
 public class DiameterGatewayService {
 
-    private Socket socket;
-    private BufferedReader reader;
-    private BufferedWriter writer;
-
     private static final Logger log =
             LoggerFactory.getLogger(DiameterGatewayService.class);
 
-    private final AtomicInteger hopIdGenerator = new AtomicInteger(1000);
+    private Socket socket;
+    private InputStream in;
+    private OutputStream out;
 
-    private final ConcurrentHashMap<Integer, CompletableFuture<String>> pendingMap =
+    private final AtomicInteger hopIdGenerator =
+            new AtomicInteger(1000);
+
+    private final ConcurrentHashMap<Integer,
+            CompletableFuture<byte[]>> pendingMap =
             new ConcurrentHashMap<>();
 
-    private final ExecutorService executor = Executors.newFixedThreadPool(200);
+    private final ExecutorService executor =
+            new ThreadPoolExecutor(
+                    20,
+                    100,
+                    60,
+                    TimeUnit.SECONDS,
+                    new ArrayBlockingQueue<>(500),
+                    new ThreadPoolExecutor.CallerRunsPolicy()
+            );
 
     private final ScheduledExecutorService scheduler =
-            Executors.newScheduledThreadPool(1);
+            Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r);
+                t.setName("diameter-watchdog");
+                t.setDaemon(true);
+                return t;
+            });
 
     @PostConstruct
     public void init() {
@@ -45,141 +61,209 @@ public class DiameterGatewayService {
     private void connect() {
         try {
             socket = new Socket("localhost", 3868);
-            reader = new BufferedReader(new InputStreamReader(socket.getInputStream()));
-            writer = new BufferedWriter(new OutputStreamWriter(socket.getOutputStream()));
 
-            sendRaw("CER|CLIENT");
-            log.info("Connected to simulator");
+            socket.setKeepAlive(true);
+            socket.setTcpNoDelay(true);
+            socket.setSoTimeout(15000);
+
+            in = socket.getInputStream();
+            out = socket.getOutputStream();
+
+            sendBinary(DiameterMessageBuilder.buildCER());
+
+            log.info("Connected to Diameter simulator on port 3868");
 
         } catch (Exception e) {
             throw new RuntimeException("Unable to connect to simulator", e);
         }
     }
 
+    public CompletableFuture<Map<String, Object>> charge(
+            ChargeRequest request) {
+
+        int hopId = hopIdGenerator.incrementAndGet();
+
+        CompletableFuture<byte[]> future =
+                new CompletableFuture<>();
+
+        pendingMap.put(hopId, future);
+
+        executor.submit(() -> {
+            try {
+                byte[] ccr =
+                        DiameterMessageBuilder.buildCCR(
+                                hopId,
+                                request.getMsisdn(),
+                                (int) request.getAmount());
+
+                sendBinary(ccr);
+
+            } catch (Exception e) {
+                pendingMap.remove(hopId);
+                future.completeExceptionally(e);
+            }
+        });
+
+        return future
+                .orTimeout(5, TimeUnit.SECONDS)
+                .thenApply(resp ->
+                        buildSuccess(hopId))
+                .exceptionally(ex ->
+                        buildFailure(hopId, ex));
+    }
+
+    private synchronized void sendBinary(byte[] data)
+            throws Exception {
+
+        out.write(data);
+        out.flush();
+    }
+
     private void startResponseListener() {
+
         Thread t = new Thread(() -> {
+
             while (true) {
                 try {
-                    String line = reader.readLine();
+                    byte[] header = in.readNBytes(20);
 
-                    if (line == null) {
+                    if (header.length < 20) {
                         reconnect();
                         continue;
                     }
 
-                    processIncoming(line);
+                    int totalLen =
+                            ((header[1] & 0xff) << 16) |
+                                    ((header[2] & 0xff) << 8) |
+                                    (header[3] & 0xff);
+
+                    byte[] body =
+                            in.readNBytes(totalLen - 20);
+
+                    byte[] full =
+                            new byte[totalLen];
+
+                    System.arraycopy(header, 0,
+                            full, 0, 20);
+
+                    System.arraycopy(body, 0,
+                            full, 20, body.length);
+
+                    processIncoming(full);
 
                 } catch (Exception e) {
                     reconnect();
                 }
             }
         });
-
+        t.setName("diameter-reader");
         t.setDaemon(true);
         t.start();
     }
 
-    private void processIncoming(String line) {
+    private void processIncoming(byte[] msg) {
 
-        if (line.startsWith("CEA")) {
-            log.info("Handshake success: {}" ,line);
+        int commandCode =
+                ((msg[5] & 0xff) << 16) |
+                        ((msg[6] & 0xff) << 8) |
+                        (msg[7] & 0xff);
+
+        int hopId =
+                ((msg[12] & 0xff) << 24) |
+                        ((msg[13] & 0xff) << 16) |
+                        ((msg[14] & 0xff) << 8) |
+                        (msg[15] & 0xff);
+
+        if (commandCode == 257) {
+            log.info("CEA received");
             return;
         }
 
-        if (line.startsWith("DWA")) {
-            log.info("Watchdog response");
+        if (commandCode == 280) {
+            log.info("DWA received");
             return;
         }
 
-        if (line.startsWith("CCA|")) {
-            String[] arr = line.split("\\|");
-            int hopId = Integer.parseInt(arr[1]);
-
-            CompletableFuture<String> future = pendingMap.remove(hopId);
+        if (commandCode == 272) {
+            CompletableFuture<byte[]> future =
+                    pendingMap.remove(hopId);
 
             if (future != null) {
-                future.complete(line);
+                future.complete(msg);
             }
         }
     }
 
-    public CompletableFuture<Map<String, Object>> charge(ChargeRequest request) {
+    private Map<String, Object> buildSuccess(
+            int hopId) {
 
-        int hopId = hopIdGenerator.incrementAndGet();
+        Map<String, Object> map =
+                new HashMap<>();
 
-        CompletableFuture<String> rawFuture = new CompletableFuture<>();
-
-        pendingMap.put(hopId, rawFuture);
-
-        executor.submit(() -> {
-            try {
-                String ccr = "CCR|" + hopId + "|" +
-                        request.getMsisdn() + "|" +
-                        request.getAmount();
-
-                sendRaw(ccr);
-                log.info("Sent request {}", ccr);
-
-            } catch (Exception e) {
-                pendingMap.remove(hopId);
-                rawFuture.completeExceptionally(e);
-            }
-        });
-
-        return rawFuture
-                .orTimeout(10, TimeUnit.SECONDS)
-                .thenApply(resp -> buildSuccess(request, resp, hopId))
-                .exceptionally(ex -> buildFailure(ex, hopId));
-    }
-
-    private Map<String, Object> buildSuccess(ChargeRequest req, String resp, int hopId) {
-        Map<String, Object> map = new HashMap<>();
         map.put("status", "SUCCESS");
-        map.put("message", "Charge processed successfully");
-        map.put("resultCode", "2001");
-        map.put("approval", "APPROVED");
         map.put("hopId", hopId);
-        map.put("mode", "ASYNC_PERSISTENT");
-        map.put("timestamp", java.time.LocalDateTime.now().toString());
+        map.put("resultCode", "2001");
+        map.put("message",
+                "Charge processed successfully");
+
         return map;
     }
 
-    private Map<String, Object> buildFailure(Throwable ex, int hopId) {
+    private Map<String, Object> buildFailure(
+            int hopId,
+            Throwable ex) {
 
         pendingMap.remove(hopId);
 
-        Map<String, Object> map = new HashMap<>();
+        Map<String, Object> map =
+                new HashMap<>();
+
         map.put("status", "FAILED");
         map.put("hopId", hopId);
         map.put("message", ex.getMessage());
 
-        if (ex.getMessage() != null &&
-                ex.getMessage().contains("timed out")) {
-            map.put("errorCode", "GATEWAY_TIMEOUT");
-        } else {
-            map.put("errorCode", "SERVICE_UNAVAILABLE");
-        }
-
         return map;
     }
 
-    private synchronized void sendRaw(String msg) throws IOException {
-        writer.write(msg);
-        writer.newLine();
-        writer.flush();
+    private void startWatchdog() {
+        scheduler.scheduleAtFixedRate(() -> {
+            try {
+                sendBinary(
+                        DiameterMessageBuilder.buildDWR()
+                );
+            } catch (Exception ignored) {
+            }
+        }, 10, 10, TimeUnit.SECONDS);
     }
 
     private synchronized void reconnect() {
+        log.warn("Reconnecting to simulator...");
+
+        closeResources();
+
         try {
-            closeResources();
+            Thread.sleep(1000);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
+
+        connect();
+    }
+
+    private void closeResources() {
+        try {
+            if (in != null) in.close();
         } catch (Exception ignored) {
         }
 
         try {
-            Thread.sleep(1000);
-            connect();
-        } catch (Exception e) {
-            e.printStackTrace();
+            if (out != null) out.close();
+        } catch (Exception ignored) {
+        }
+
+        try {
+            if (socket != null) socket.close();
+        } catch (Exception ignored) {
         }
     }
 
@@ -188,31 +272,5 @@ public class DiameterGatewayService {
         executor.shutdownNow();
         scheduler.shutdownNow();
         closeResources();
-    }
-
-    private void closeResources() {
-        try {
-            if (reader != null) reader.close();
-        } catch (Exception ignored) {
-        }
-        try {
-            if (writer != null) writer.close();
-        } catch (Exception ignored) {
-        }
-        try {
-            if (socket != null) socket.close();
-        } catch (Exception ignored) {
-        }
-    }
-
-    private void startWatchdog() {
-        scheduler.scheduleAtFixedRate(() -> {
-            try {
-                sendRaw("DWR|PING");
-                log.info("Sent watchdog");
-            } catch (Exception e) {
-                log.error("Watchdog failed", e);
-            }
-        }, 10, 10, TimeUnit.SECONDS);
     }
 }
